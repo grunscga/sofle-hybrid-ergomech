@@ -57,7 +57,9 @@
             #binding-cells = <1>;
         };
 
-        /* Selecting the profile that is already active restarts advertising. */
+        /* The active profile stays quiet while USB is enumerated.
+         * Selecting it again, with the cable unplugged, advertises so the host can reconnect. */
+
         bt_sel: bt_sel {
             compatible = "zmk,behavior-bt-profile";
             #binding-cells = <1>;

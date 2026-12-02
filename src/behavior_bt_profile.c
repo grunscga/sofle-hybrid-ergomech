@@ -10,16 +10,18 @@
 #include <stdio.h>
 
 #include <zephyr/bluetooth/bluetooth.h>
-#include <zephyr/bluetooth/uuid.h>
+#include <zephyr/bluetooth/conn.h>
 #include <zephyr/device.h>
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
+#include <zephyr/sys/atomic.h>
 
 #include <drivers/behavior.h>
 #include <zmk/behavior.h>
 #include <zmk/ble.h>
 #include <zmk/endpoints.h>
 #include <zmk/event_manager.h>
+#include <zmk/events/ble_active_profile_changed.h>
 #include <zmk/events/usb_conn_state_changed.h>
 #include <zmk/usb.h>
 
@@ -28,26 +30,24 @@ LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 #if IS_ENABLED(CONFIG_ZMK_DISPLAY) && IS_ENABLED(CONFIG_ZMK_DISPLAY_STATUS_SCREEN_CUSTOM)
 #include <lvgl.h>
 #include <zmk/display.h>
-#include <zmk/events/ble_active_profile_changed.h>
 #include <zmk/events/endpoint_changed.h>
 #include <output_status.h>
 #endif
 
-/* ZMK remembers USB as the preferred output, including after the cable is
- * gone and the active profile has dropped. Selecting the profile that is
- * already active is also a no-op, so it does not start advertising again.
- * Prefer Bluetooth whenever USB is not enumerated. A fresh advertisement is
- * required when the link dropped out of range: ZMK will not restart one it
- * already considers running. The bytes match the open advertisement in ZMK
- * ble.c, which is not aimed at one profile. */
+/* ZMK starts open advertising as soon as the active profile drops and leaves
+ * it running. A computer that cannot reach the keyboard retries that
+ * advertisement until it abandons the saved key. Stay quiet while USB is
+ * enumerated, and advertise again when the cable is gone or the active
+ * profile key is pressed. update_advertising() will not start an
+ * advertisement it still considers running, so a stop has to clear
+ * advertising_status. That global lives in ZMK app/src/ble.c and
+ * ZMK_ADV_NONE is 0. */
 extern int update_advertising(void);
+extern int advertising_status;
 
-static struct bt_data open_ad[] = {
-    BT_DATA_BYTES(BT_DATA_GAP_APPEARANCE, BT_BYTES_LIST_LE16(CONFIG_BT_DEVICE_APPEARANCE)),
-    BT_DATA_BYTES(BT_DATA_FLAGS, (BT_LE_AD_GENERAL | BT_LE_AD_NO_BREDR)),
-    BT_DATA_BYTES(BT_DATA_UUID16_SOME, BT_UUID_16_ENCODE(BT_UUID_HIDS_VAL),
-                  BT_UUID_16_ENCODE(BT_UUID_BAS_VAL)),
-};
+#define SOFLE_ADV_NONE 0
+/* Long enough for ZMK's own advertising work to finish first. */
+#define SOFLE_ADV_SYNC_DELAY_MS 300
 
 static bool usb_hid_ready;
 K_MUTEX_DEFINE(bt_profile_lock);
@@ -136,45 +136,59 @@ static void refresh_output_icon(void) {
 static void refresh_output_icon(void) {}
 #endif
 
-static void restart_active_advertising(struct k_work *work) {
+static atomic_t force_adv_restart;
+
+static void schedule_adv_sync(void);
+
+static void stop_host_advertising(void) {
+    int err = bt_le_adv_stop();
+    if (err && err != -EALREADY) {
+        LOG_WRN("Could not stop advertising (%d)", err);
+        return;
+    }
+    advertising_status = SOFLE_ADV_NONE;
+}
+
+static void sync_host_advertising(struct k_work *work) {
     ARG_UNUSED(work);
+    bool force = atomic_clear(&force_adv_restart);
 
     k_mutex_lock(&bt_profile_lock, K_FOREVER);
-    bool skip = usb_hid_ready || zmk_ble_active_profile_is_connected();
+    bool usb = usb_hid_ready;
     k_mutex_unlock(&bt_profile_lock);
-    if (skip) {
+
+    if (zmk_ble_active_profile_is_connected()) {
         return;
     }
 
-    /* Pull ZMK's advertising state forward when it had never started. This is
-     * a no-op when ZMK already believes an advertisement is running. */
+    if (usb) {
+        stop_host_advertising();
+        LOG_INF("Suppressed advertising for profile %d while USB is connected",
+                zmk_ble_active_profile_index());
+        refresh_output_icon();
+        return;
+    }
+
+    /* Adjust-1 while already selected is the wake button. ZMK ignores that
+     * key, and it also will not restart an advertisement it thinks is running. */
+    if (force) {
+        stop_host_advertising();
+    }
+
     int err = update_advertising();
     if (err) {
         LOG_WRN("Advertising update failed (%d)", err);
-    }
-    if (zmk_usb_is_hid_ready() || zmk_ble_active_profile_is_connected()) {
         return;
     }
-
-    err = bt_le_adv_stop();
-    if (err && err != -EALREADY) {
-        LOG_WRN("Could not stop advertising (%d)", err);
-    }
-
-    err = bt_le_adv_start(BT_LE_ADV_PARAM(BT_LE_ADV_OPT_CONN | BT_LE_ADV_OPT_USE_NAME |
-                                              BT_LE_ADV_OPT_FORCE_NAME_IN_AD,
-                                          BT_GAP_ADV_FAST_INT_MIN_2, BT_GAP_ADV_FAST_INT_MAX_2,
-                                          NULL),
-                          open_ad, ARRAY_SIZE(open_ad), NULL, 0);
-    if (err && err != -EALREADY) {
-        LOG_ERR("Could not restart advertising (%d)", err);
-        return;
-    }
-    LOG_INF("Restarted advertising for profile %d", zmk_ble_active_profile_index());
+    LOG_INF("Advertising profile %d", zmk_ble_active_profile_index());
     refresh_output_icon();
 }
 
-K_WORK_DEFINE(restart_adv_work, restart_active_advertising);
+K_WORK_DELAYABLE_DEFINE(sync_adv_work, sync_host_advertising);
+
+static void schedule_adv_sync(void) {
+    k_work_reschedule(&sync_adv_work, K_MSEC(SOFLE_ADV_SYNC_DELAY_MS));
+}
 
 static void boot_prefer_output(struct k_work *work) {
     ARG_UNUSED(work);
@@ -182,6 +196,7 @@ static void boot_prefer_output(struct k_work *work) {
     usb_hid_ready = zmk_usb_is_hid_ready();
     prefer_output_for_cable();
     k_mutex_unlock(&bt_profile_lock);
+    schedule_adv_sync();
     refresh_output_icon();
 }
 
@@ -190,18 +205,17 @@ K_WORK_DELAYABLE_DEFINE(boot_pref_work, boot_prefer_output);
 static int usb_output_listener(const zmk_event_t *eh) {
     ARG_UNUSED(eh);
     bool ready = zmk_usb_is_hid_ready();
-    bool restart = false;
 
     k_mutex_lock(&bt_profile_lock, K_FOREVER);
-    if (ready != usb_hid_ready) {
+    bool changed = ready != usb_hid_ready;
+    if (changed) {
         usb_hid_ready = ready;
         prefer_output_for_cable();
-        restart = !ready && !zmk_ble_active_profile_is_connected();
     }
     k_mutex_unlock(&bt_profile_lock);
 
-    if (restart) {
-        k_work_submit(&restart_adv_work);
+    if (changed) {
+        schedule_adv_sync();
     }
     refresh_output_icon();
     return ZMK_EV_EVENT_BUBBLE;
@@ -210,8 +224,40 @@ static int usb_output_listener(const zmk_event_t *eh) {
 ZMK_LISTENER(bt_profile_usb, usb_output_listener);
 ZMK_SUBSCRIPTION(bt_profile_usb, zmk_usb_conn_state_changed);
 
+static int ble_profile_listener(const zmk_event_t *eh) {
+    ARG_UNUSED(eh);
+    /* Profile selection starts advertising immediately, including while the
+     * cable is enumerated. The sync work stops that after ZMK has finished. */
+    schedule_adv_sync();
+    return ZMK_EV_EVENT_BUBBLE;
+}
+
+ZMK_LISTENER(bt_profile_ble, ble_profile_listener);
+ZMK_SUBSCRIPTION(bt_profile_ble, zmk_ble_active_profile_changed);
+
+static void sofle_bt_connected(struct bt_conn *conn, uint8_t err) {
+    ARG_UNUSED(conn);
+    ARG_UNUSED(err);
+    schedule_adv_sync();
+}
+
+static void sofle_bt_disconnected(struct bt_conn *conn, uint8_t reason) {
+    ARG_UNUSED(conn);
+    ARG_UNUSED(reason);
+    schedule_adv_sync();
+}
+
+static struct bt_conn_cb sofle_conn_cb = {
+    .connected = sofle_bt_connected,
+    .disconnected = sofle_bt_disconnected,
+};
+
 static int bt_profile_init(void) {
     usb_hid_ready = zmk_usb_is_hid_ready();
+    int err = bt_conn_cb_register(&sofle_conn_cb);
+    if (err) {
+        LOG_ERR("Could not register Bluetooth connection callbacks (%d)", err);
+    }
     /* Settings load can restore a saved USB preference after this init. */
     k_work_schedule(&boot_pref_work, K_MSEC(1500));
     return 0;
@@ -229,7 +275,6 @@ static int on_bt_profile_pressed(struct zmk_behavior_binding *binding,
         return -EINVAL;
     }
 
-    bool restart = false;
     int err = 0;
 
     k_mutex_lock(&bt_profile_lock, K_FOREVER);
@@ -240,13 +285,11 @@ static int on_bt_profile_pressed(struct zmk_behavior_binding *binding,
     if ((uint8_t)index != zmk_ble_active_profile_index()) {
         err = zmk_ble_prof_select(index);
     } else if (!usb_hid_ready && !zmk_ble_active_profile_is_connected()) {
-        restart = true;
+        atomic_set(&force_adv_restart, 1);
     }
     k_mutex_unlock(&bt_profile_lock);
 
-    if (restart) {
-        k_work_submit(&restart_adv_work);
-    }
+    schedule_adv_sync();
     refresh_output_icon();
     return err == 0 ? ZMK_BEHAVIOR_OPAQUE : err;
 }
